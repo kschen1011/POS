@@ -26,6 +26,10 @@ body{font-family:-apple-system,'PingFang TC','Microsoft JhengHei',sans-serif;bac
 .ld-dot{width:8px;height:8px;background:rgba(255,255,255,.4);border-radius:50%;animation:dt 1.2s ease infinite}
 .ld-dot:nth-child(2){animation-delay:.2s}.ld-dot:nth-child(3){animation-delay:.4s}
 @keyframes dt{0%,80%,100%{transform:scale(.8);opacity:.4}40%{transform:scale(1.2);opacity:1}}
+#load-warn{display:none;position:fixed;left:10px;right:10px;bottom:76px;z-index:900;background:#B91C1C;color:#fff;border-radius:12px;padding:10px 12px;font-size:13px;font-weight:700;align-items:center;gap:10px;box-shadow:0 4px 14px rgba(0,0,0,.35)}
+#load-warn.show{display:flex}
+#load-warn span{flex:1;line-height:1.4}
+#load-warn button{background:#fff;color:#B91C1C;border:none;border-radius:8px;padding:8px 12px;font-size:13px;font-weight:800;white-space:nowrap;cursor:pointer}
 #alert-banner{display:none;background:var(--err);color:#fff;font-size:13px;font-weight:700;text-align:center;position:fixed;top:var(--top);left:0;right:0;height:40px;line-height:40px;z-index:99}
 #alert-banner.show{display:block}
 body.has-banner{--bh:40px}
@@ -274,6 +278,7 @@ body.has-cart #main{padding-bottom:calc(var(--nav) + var(--bar-h, 140px) + env(s
     </div>
   </div>
 </div>
+<div id="load-warn"></div>
 <div id="alert-banner">⚠️ 有雪球批次已超過 10 天！請盡快促銷處理。</div>
 <div id="main">
   <div class="view show" id="v-pos"></div>
@@ -416,6 +421,7 @@ const BOM={
 
 // ── State ──
 let prods=[],mats=[],stks={},batches={},mvs=[],salesCache={},preorders=[];
+let salesOK={},dataReady=false; // dataReady：首次資料成功載入前，禁止任何寫入，避免用空資料覆蓋雲端
 let operators=['KS','YP','YH','YR','CT']; // 從 Firebase 載入後覆蓋
 let currentOp=localStorage.getItem('hk_operator')||'';
 let isCheckingOut=false; // 防止重複結帳
@@ -455,6 +461,7 @@ function rerenderCurrent(){
 }
 // 若資料過期則重新載入
 async function refreshIfStale(force=false){
+  if(isCheckingOut)return; // 結帳進行中不重新載入，避免資料被中途換掉
   if(!force && Date.now()-lastLoadTime < STALE_MS) return;
   console.log('資料過期，重新同步...');
   await loadAll();
@@ -505,6 +512,23 @@ function updateAlertBanner(){
 }
 
 // ── Data Load/Save ──
+// ── 讀取失敗／資料疑似不完整提示 ──
+let _retryT=null;
+function showLoadWarn(msg){
+  const el=document.getElementById('load-warn');if(!el)return;
+  el.innerHTML='<span>⚠️ '+msg+'<br><span style="font-weight:500;font-size:12px">請先不要結帳，按右側按鈕重新讀取</span></span><button onclick="retryLoad(this)">重新讀取</button>';
+  el.classList.add('show');
+}
+function hideLoadWarn(){document.getElementById('load-warn')?.classList.remove('show');}
+async function retryLoad(btn){
+  if(btn){btn.disabled=true;btn.textContent='讀取中...';}
+  await loadAll();updateAlertBanner();rerenderCurrent();updateSyncLabel();
+  if(btn){btn.disabled=false;btn.textContent='重新讀取';}
+}
+function scheduleRetry(ms){
+  if(_retryT)return;
+  _retryT=setTimeout(async()=>{_retryT=null;if(isCheckingOut){scheduleRetry(3000);return;}await loadAll();updateAlertBanner();rerenderCurrent();updateSyncLabel();},ms||10000);
+}
 async function loadAll(){
   try{
     const[ps,is,bs,ms,pr,op]=await Promise.all([pos.doc('products').get(),pos.doc('inventory').get(),pos.doc('batches').get(),pos.doc('movements').get(),pos.doc('preorders').get(),pos.doc('operators').get()]);
@@ -520,7 +544,14 @@ async function loadAll(){
     if(pr.exists)preorders=pr.data().items||[];
     if(op.exists&&op.data().list?.length)operators=op.data().list;
     else await pos.doc('operators').set({list:operators}); // 首次：寫入預設名單
-    await loadSalesMonth(ymStr(new Date()));
+    const salesGood=await loadSalesMonth(ymStr(new Date()));
+    dataReady=true;
+    // 交易記錄讀取失敗：燈號顯示離線，5 秒後自動重試
+    const _ymNow=ymStr(new Date());
+    if(!salesGood){showLoadWarn('本月交易記錄讀取失敗，畫面可能不完整');scheduleRetry(5000);}
+    else if(!prods||prods.length===0){showLoadWarn('商品資料是空的，可能讀取不完整');scheduleRetry(5000);}
+    else if((salesCache[_ymNow]||[]).length===0&&new Date().getDate()>3){showLoadWarn('本月交易記錄是空的，可能讀取不完整');}
+    else hideLoadWarn();
     // Safety check: if products still empty after load, just warn (DO NOT wipe data)
     if(!prods||prods.length===0){
       console.warn('Products empty after load - possible Firebase read error. Will retry.');
@@ -531,13 +562,13 @@ async function loadAll(){
       }, 2000);
     }
     lastLoadTime=Date.now();
-    setSyncStatus(true);
+    setSyncStatus(salesGood);
     initOperator(); // 資料載入後才初始化操作者畫面
-  }catch(e){console.error('loadAll',e);setSyncStatus(false);}
+  }catch(e){console.error('loadAll',e);setSyncStatus(false);showLoadWarn('雲端資料讀取失敗');scheduleRetry(10000);}
 }
 async function loadSalesMonth(ym){
-  try{const s=await pos.doc('sales_'+ym).get();salesCache[ym]=s.exists?(s.data().items||[]):[];}
-  catch(e){salesCache[ym]=[];}
+  try{const s=await pos.doc('sales_'+ym).get();salesCache[ym]=s.exists?(s.data().items||[]):[];salesOK[ym]=true;return true;}
+  catch(e){console.error('loadSalesMonth failed',ym,e);salesOK[ym]=false;return false;} // 失敗時不清空，也不當成「沒有交易」
 }
 async function saveProds(){await pos.doc('products').set({items:prods});}
 async function saveInv(){await pos.doc('inventory').set({stks,mats});}
@@ -550,9 +581,65 @@ async function saveBatches(){
   }
   await pos.doc('batches').set({items:clean});
 }
-async function saveMvs(){if(mvs.length>500)mvs=mvs.slice(-500);await pos.doc('movements').set({mvs});}
+function mvKey(m){return m.id||(m.ts+'|'+m.pid+'|'+m.type+'|'+m.qty);}
+async function saveMvs(){
+  // 先讀雲端最新版，與本機合併（以 id 去重）再寫回，避免整份覆蓋別支手機剛寫的明細
+  const ref=pos.doc('movements');
+  const merged=await db.runTransaction(async tx=>{
+    const snap=await tx.get(ref);
+    const cloud=snap.exists?(snap.data().mvs||[]):[];
+    const seen=new Set(),all=[];
+    for(const m of [...cloud,...mvs]){if(!m)continue;const k=mvKey(m);if(seen.has(k))continue;seen.add(k);all.push(m);}
+    all.sort((a,b)=>String(a.ts).localeCompare(String(b.ts)));
+    const out=all.length>500?all.slice(-500):all;
+    tx.set(ref,{mvs:out});
+    return out;
+  });
+  mvs=merged;
+}
 async function savePreorders(){await pos.doc('preorders').set({items:preorders});}
-async function saveSales(ym){await pos.doc('sales_'+ym).set({items:salesCache[ym]||[]});}
+async function saveSales(ym){await pos.doc('sales_'+ym).set({items:salesCache[ym]||[]});} // 僅保留給舊流程；新增/刪除請用下面的 Tx 版本
+// ── 交易記錄：用 transaction 先讀雲端最新再寫，不會覆蓋別人的交易 ──
+async function mergeSalesTx(ym,recs){
+  const ref=pos.doc('sales_'+ym);
+  const r=await db.runTransaction(async tx=>{
+    const snap=await tx.get(ref);
+    const cur=snap.exists?(snap.data().items||[]):[];
+    const ids=new Set(cur.map(x=>x.id));
+    let added=0,amount=0;
+    for(const rec of recs){if(ids.has(rec.id))continue;ids.add(rec.id);cur.push(rec);added++;amount+=rec.total||0;}
+    cur.sort((a,b)=>String(a.ts).localeCompare(String(b.ts)));
+    if(added>0)tx.set(ref,{items:cur});
+    return{items:cur,added,amount};
+  });
+  salesCache[ym]=r.items;salesOK[ym]=true;
+  return r;
+}
+async function addSaleTx(ym,rec){return mergeSalesTx(ym,[rec]);}
+async function removeSalesTx(ym,pred){
+  const ref=pos.doc('sales_'+ym);
+  const r=await db.runTransaction(async tx=>{
+    const snap=await tx.get(ref);
+    const cur=snap.exists?(snap.data().items||[]):[];
+    const keep=[],gone=[];
+    for(const x of cur)(pred(x)?gone:keep).push(x);
+    if(gone.length>0)tx.set(ref,{items:keep});
+    return{items:keep,count:gone.length,amount:gone.reduce((a,x)=>a+(x.total||0),0)};
+  });
+  salesCache[ym]=r.items;salesOK[ym]=true;
+  return r;
+}
+// 重大操作稽核紀錄（誰、何時、做了什麼），盡力而為，失敗不影響主流程
+async function auditLog(entry){
+  try{
+    await pos.doc('audit').set({items:firebase.firestore.FieldValue.arrayUnion({ts:new Date().toISOString(),operator:currentOp||'',...entry})},{merge:true});
+  }catch(e){console.error('auditLog failed',e);}
+}
+function needReady(){
+  if(dataReady)return true;
+  alert('⚠️ 資料尚未成功載入，為避免覆蓋雲端資料，暫時無法操作。\n請確認網路後，按右上角 ↻ 重新同步。');
+  return false;
+}
 
 // ── Migration ──
 async function importLegacyData(){
@@ -673,6 +760,7 @@ async function checkout(){
   // ── 防呆：防止重複結帳 ──
   if(isCheckingOut){showToast('結帳處理中，請稍候...');return;}
   if(!cart.length)return;
+  if(!needReady())return;
 
   isCheckingOut=true;
   renderPOSBar(); // 立即更新按鈕為 loading 狀態
@@ -702,11 +790,8 @@ async function checkout(){
     mvs.push({id:genId(),ts:new Date().toISOString(),pid:c.pid,name:p.name,type:'out',qty:c.qty,operator:currentOp||'',
       reason:'POS銷售['+(custType==='walkin'?'現場':'預訂')+'] 批次:'+batchInfo});
   }
-  if(!salesCache[ym])salesCache[ym]=[];
-  salesCache[ym].push(rec);
-
   try{
-    await Promise.all([saveSales(ym),saveInv(),saveBatches(),saveMvs()]);
+    await Promise.all([addSaleTx(ym,rec),saveInv(),saveBatches(),saveMvs()]);
     setSyncStatus(true);
     // ✅ 儲存成功：更新本地 log 狀態
     try{
@@ -729,6 +814,7 @@ async function checkout(){
     mvs=snapMvs;
     cart=snapCart;
     salesCache[ym]=(salesCache[ym]||[]).filter(s=>s.id!==rec.id);
+    try{await removeSalesTx(ym,s=>s.id===rec.id);}catch(e3){console.error('cleanup sale failed',e3);} // 盡力撤回已寫入雲端的交易，避免重試造成重複
     setSyncStatus(false);
     // ❌ 明顯警示：alert 確保店員看到
     alert('❌ 結帳失敗！\n\n購物車已保留，請確認網路後重新結帳。\n\n（此筆已記錄在設定→結帳記錄）');
@@ -738,6 +824,7 @@ async function checkout(){
   }
 }
 async function deleteSale(ym,id){
+  if(!needReady())return;
   // 檢查是否有重複訂單（相同品項在 60 秒內）
   const sale0=(salesCache[ym]||[]).find(s=>s.id===id);
   if(sale0){
@@ -775,14 +862,15 @@ async function deleteSale(ym,id){
       mvs.push({id:genId(),ts:new Date().toISOString(),pid:si.pid,name:si.name,type:'adjust',qty:si.qty,reason:'刪除銷售還原（舊資料-無批次紀錄）'});
     }
   }
-  salesCache[ym].splice(idx,1);
-  await Promise.all([saveSales(ym),saveInv(),saveBatches(),saveMvs()]);
+  await Promise.all([removeSalesTx(ym,s=>s.id===id),saveInv(),saveBatches(),saveMvs()]);
+  auditLog({action:'deleteSale',saleId:id,saleTs:sale.ts,amount:sale.total,items:sale.items.map(i=>i.name+'×'+i.qty).join(', ')});
   updateAlertBanner();renderReports();
 }
 
 // ── Inventory Ops ──
 async function addStock(pid,qty,bDate){
   if(!qty||qty<=0)return;
+  if(!needReady())return;
   const p=getProd(pid);if(!p)return;
   if(window._addStockLock)return;
   window._addStockLock=true;
@@ -809,6 +897,7 @@ async function addStock(pid,qty,bDate){
 }
 async function adjustStock(pid,qty,reason){
   if(!reason)return;
+  if(!needReady())return;
   const p=getProd(pid);
   if(qty<0){
     // 減少：LIFO 從最新批次扣（農會出貨邏輯）
@@ -1054,6 +1143,7 @@ function toggleBulkRow(pid){
 }
 async function submitBulkInstock(){
   if(window._bulkLock)return;
+  if(!needReady())return;
   const bDate=document.getElementById('bulk-date')?.value||today();
   const snowballs=prods.filter(p=>p.active&&p.category==='snowball');
   const others=prods.filter(p=>p.active&&p.category!=='snowball'&&p.category!=='packaging');
@@ -1219,17 +1309,15 @@ async function fulfillPreorder(id){
   if(!confirm('確認這筆預訂單已出貨完成？\n出貨日：'+order.deliveryDate+'\n金額：NT$'+order.total+(order.note?'\n備註：'+order.note:'')))return;
   // Record as sale in the delivery month
   const ym=ymStr(new Date(order.deliveryDate));
-  if(!salesCache[ym])await loadSalesMonth(ym);
-  if(!salesCache[ym])salesCache[ym]=[];
-  salesCache[ym].push({
+  const saleRec={
     id:order.id,
     ts:order.deliveryDate+'T12:00:00.000Z',
     items:order.items,total:order.total,discount:order.discount,
     custType:'online',fulfilledAt:new Date().toISOString(),
     fromPreorder:true
-  });
+  };
   order.status='fulfilled';order.fulfilledAt=new Date().toISOString();
-  await Promise.all([savePreorders(),saveSales(ym)]);
+  await Promise.all([savePreorders(),addSaleTx(ym,saleRec)]);
   renderReports();updateAlertBanner();
   alert('✅ 出貨完成！已記錄到 '+order.deliveryDate+' 的銷售報表。');
 }
@@ -1686,10 +1774,14 @@ async function changeRepDate(d){
   renderReports();
 }
 async function clearToday(){
-  if(!confirm('確定清空今日（'+repDate+'）的交易？此操作不還原庫存。'))return;
-  const ym=repDate.slice(0,4)+repDate.slice(5,7);
-  if(salesCache[ym])salesCache[ym]=salesCache[ym].filter(s=>datStr(new Date(s.ts))!==repDate);
-  await saveSales(ym);renderReports();
+  if(!needReady())return;
+  const day=repDate,ym=day.slice(0,4)+day.slice(5,7);
+  const n=(salesCache[ym]||[]).filter(s=>datStr(new Date(s.ts))===day).length;
+  const typed=prompt('⚠️ 這會刪除 '+day+' 的 '+n+' 筆交易記錄。\n不會還原庫存，也無法復原。\n\n若確定，請輸入「清空」兩個字：');
+  if(typed!=='清空'){if(typed!==null)alert('未輸入「清空」，已取消。');return;}
+  const r=await removeSalesTx(ym,s=>datStr(new Date(s.ts))===day);
+  await auditLog({action:'clearToday',day,count:r.count,amount:r.amount});
+  renderReports();
 }
 async function renderRepMonth(el){
   if(!salesCache[repMonth])await loadSalesMonth(repMonth);
@@ -1998,6 +2090,42 @@ function renderSetOps(el){
   h+=`</div>`;
   el.innerHTML=h;
 }
+// ── 從本機結帳記錄補回遺失的交易（只補交易記錄，不動庫存；以 id 去重，可重複執行）──
+function logToSale(l){
+  const items=String(l.items||'').split(', ').filter(Boolean).map(t=>{
+    const i=t.lastIndexOf('×');
+    const name=i>0?t.slice(0,i):t;
+    const qty=i>0?(parseInt(t.slice(i+1),10)||1):1;
+    const pr=prods.find(x=>x.name===name);
+    return{pid:pr?pr.id:0,name,qty,unitPrice:pr?pr.price:0};
+  });
+  return{id:l.id,ts:l.ts,items,total:Number(l.total)||0,discount:0,custType:'walkin',operator:l.operator||'',restored:true};
+}
+async function restoreFromLog(){
+  if(!needReady())return;
+  const logs=getCoLogs().filter(l=>l.status==='ok'&&l.id&&l.ts);
+  if(!logs.length){alert('本機沒有可補回的成功記錄。');return;}
+  const byYm={};
+  logs.forEach(l=>{const ym=ymStr(new Date(l.ts));(byYm[ym]=byYm[ym]||[]).push(l);});
+  const plan=[];let miss=0,amt=0,minTs='9',maxTs='';
+  try{
+    for(const ym of Object.keys(byYm)){
+      const snap=await pos.doc('sales_'+ym).get();
+      const ids=new Set((snap.exists?(snap.data().items||[]):[]).map(x=>x.id));
+      const need=byYm[ym].filter(l=>!ids.has(l.id));
+      if(need.length){plan.push([ym,need]);miss+=need.length;need.forEach(l=>{amt+=Number(l.total)||0;if(l.ts<minTs)minTs=l.ts;if(l.ts>maxTs)maxTs=l.ts;});}
+    }
+  }catch(e){alert('❌ 無法讀取雲端資料，已取消。請確認網路後再試。\n'+e.message);return;}
+  if(!miss){alert('✅ 雲端交易記錄已包含本機所有結帳記錄，沒有需要補回的。');return;}
+  if(!confirm('找到 '+miss+' 筆雲端缺少的交易\n期間：'+fmtDT(minTs)+' ～ '+fmtDT(maxTs)+'\n金額合計：NT$'+amt.toLocaleString()+'\n\n將補回到交易記錄。\n不會更動庫存，可重複執行不會重複補。\n\n確定補回？'))return;
+  try{
+    let added=0;
+    for(const [ym,need] of plan){const r=await mergeSalesTx(ym,need.map(logToSale));added+=r.added;}
+    auditLog({action:'restoreFromLog',count:added,amount:amt});
+    alert('✅ 已補回 '+added+' 筆交易（NT$'+amt.toLocaleString()+'）。\n請到「報表」確認。');
+    renderSettings();
+  }catch(e){alert('❌ 補回失敗：'+e.message);}
+}
 async function copyCoLogs(){
   const lines=getCoLogs().map(l=>[l.ts,l.operator||'',l.total,l.status,l.items].join(' | '));
   const txt=lines.join('\n');
@@ -2019,6 +2147,7 @@ function renderSetLog(el){
   h+=`<button class="btn btn-s btn-xs" onclick="if(confirm('確定清除所有結帳記錄？')){localStorage.removeItem('hk_co_log');renderSettings();}">清除記錄</button></div>`;
   h+=`<div style="font-size:12px;color:var(--muted);margin-bottom:8px">儲存在本機，可用來追查失敗的結帳。共 ${logs.length} 筆。</div>`;
   h+=`<button class="btn btn-p btn-sm btn-full" style="margin-bottom:12px" onclick="copyCoLogs()">📋 複製全部記錄（${logs.length} 筆）</button>`;
+  h+=`<button class="btn btn-s btn-sm btn-full" style="margin-bottom:12px;border-color:var(--p);color:var(--p)" onclick="restoreFromLog()">♻️ 從結帳記錄補回遺失的交易</button>`;
   h+=`<textarea id="co-export" readonly style="display:none;width:100%;height:160px;font-size:12px;margin-bottom:12px;border:1.5px solid var(--bdr);border-radius:8px;padding:8px"></textarea>`;
   if(failed.length){
     h+=`<div style="font-size:13px;font-weight:700;color:var(--err);margin-bottom:6px">❌ 失敗（${failed.length}筆）— 這些未計入庫存和報表</div>`;
