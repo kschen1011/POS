@@ -268,7 +268,7 @@ body.has-cart #main{padding-bottom:calc(var(--nav) + var(--bar-h, 140px) + env(s
   </div>
 </div>
 <div id="topbar">
-  <span class="tb-logo">🍪 半吊子廚房 POS</span>
+  <span class="tb-logo">🍪 半吊子廚房 POS <span style="font-size:10px;font-weight:600;opacity:.75;margin-left:4px">v1229-4</span></span>
   <div style="display:flex;align-items:center;gap:8px">
     <span id="op-badge" onclick="openOpSwitch()">👤 ...</span>
     <div class="tb-st" style="cursor:pointer" onclick="refreshIfStale(true)" title="點此手動同步">
@@ -310,6 +310,7 @@ body.has-cart #main{padding-bottom:calc(var(--nav) + var(--bar-h, 140px) + env(s
       <button class="stab" onclick="setSetTab('ops')">👤 夥伴管理</button>
       <button class="stab" onclick="setSetTab('log')">🧾 結帳記錄</button>
       <button class="stab" onclick="setSetTab('mat')">🌾 原料庫存</button>
+      <button class="stab" onclick="setSetTab('bak')">💾 備份</button>
     </div>
     <div id="set-body"></div>
   </div>
@@ -512,6 +513,13 @@ function updateAlertBanner(){
 }
 
 // ── Data Load/Save ──
+// ── 逾時保護（只用在「讀取」，寫入不加逾時以免產生重複寫入）──
+function withTimeout(p,ms,label){
+  return Promise.race([p,new Promise((_,rej)=>setTimeout(()=>rej(new Error((label||'操作')+'逾時')),ms))]);
+}
+// 手機網路狀態變化：立刻反應，不用等 Firestore 的 10 秒
+window.addEventListener('offline',()=>{setSyncStatus(false);showLoadWarn('手機目前沒有網路');});
+window.addEventListener('online',()=>{setSyncStatus(false);showLoadWarn('網路已恢復，重新讀取中...');scheduleRetry(300);});
 // ── 讀取失敗／資料疑似不完整提示 ──
 let _retryT=null;
 function showLoadWarn(msg){
@@ -531,7 +539,8 @@ function scheduleRetry(ms){
 }
 async function loadAll(){
   try{
-    const[ps,is,bs,ms,pr,op]=await Promise.all([pos.doc('products').get(),pos.doc('inventory').get(),pos.doc('batches').get(),pos.doc('movements').get(),pos.doc('preorders').get(),pos.doc('operators').get()]);
+    if(!navigator.onLine)throw new Error('offline'); // 沒網路就立刻失敗，不等 10 秒
+    const[ps,is,bs,ms,pr,op]=await withTimeout(Promise.all([pos.doc('products').get(),pos.doc('inventory').get(),pos.doc('batches').get(),pos.doc('movements').get(),pos.doc('preorders').get(),pos.doc('operators').get()]),7000,'讀取雲端資料');
     if(ps.exists)prods=ps.data().items||[];
     if(is.exists){stks=is.data().stks||{};mats=is.data().mats||[];}
     if(bs.exists){
@@ -564,10 +573,10 @@ async function loadAll(){
     lastLoadTime=Date.now();
     setSyncStatus(salesGood);
     initOperator(); // 資料載入後才初始化操作者畫面
-  }catch(e){console.error('loadAll',e);setSyncStatus(false);showLoadWarn('雲端資料讀取失敗');scheduleRetry(10000);}
+  }catch(e){console.error('loadAll',e);setSyncStatus(false);showLoadWarn(navigator.onLine?'雲端資料讀取失敗':'手機目前沒有網路');scheduleRetry(navigator.onLine?10000:4000);}
 }
 async function loadSalesMonth(ym){
-  try{const s=await pos.doc('sales_'+ym).get();salesCache[ym]=s.exists?(s.data().items||[]):[];salesOK[ym]=true;return true;}
+  try{if(!navigator.onLine)throw new Error('offline');const s=await withTimeout(pos.doc('sales_'+ym).get(),7000,'讀取交易記錄');salesCache[ym]=s.exists?(s.data().items||[]):[];salesOK[ym]=true;return true;}
   catch(e){console.error('loadSalesMonth failed',ym,e);salesOK[ym]=false;return false;} // 失敗時不清空，也不當成「沒有交易」
 }
 async function saveProds(){await pos.doc('products').set({items:prods});}
@@ -636,6 +645,7 @@ async function auditLog(entry){
   }catch(e){console.error('auditLog failed',e);}
 }
 function needReady(){
+  if(!navigator.onLine){alert('⚠️ 手機目前沒有網路，無法儲存。\n請確認網路連線後再操作。');return false;}
   if(dataReady)return true;
   alert('⚠️ 資料尚未成功載入，為避免覆蓋雲端資料，暫時無法操作。\n請確認網路後，按右上角 ↻ 重新同步。');
   return false;
@@ -791,7 +801,8 @@ async function checkout(){
       reason:'POS銷售['+(custType==='walkin'?'現場':'預訂')+'] 批次:'+batchInfo});
   }
   try{
-    await Promise.all([addSaleTx(ym,rec),saveInv(),saveBatches(),saveMvs()]);
+    await addSaleTx(ym,rec); // 先寫交易（需要連線，離線會立刻失敗），成功後才寫庫存，避免庫存先被寫入卻沒有交易
+    await Promise.all([saveInv(),saveBatches(),saveMvs()]);
     setSyncStatus(true);
     // ✅ 儲存成功：更新本地 log 狀態
     try{
@@ -827,6 +838,14 @@ async function deleteSale(ym,id){
   if(!needReady())return;
   // 檢查是否有重複訂單（相同品項在 60 秒內）
   const sale0=(salesCache[ym]||[]).find(s=>s.id===id);
+  if(sale0&&sale0.restored){
+    // 補回的交易沒有批次資訊、當初的庫存也不是這次補的：只刪記錄，不動庫存
+    if(!confirm('這筆是「補回」的交易。\n只會刪除這筆記錄，不會更動庫存。\n\n金額：NT$'+sale0.total+'\n確定刪除？'))return;
+    await removeSalesTx(ym,s=>s.id===id);
+    auditLog({action:'deleteRestoredSale',saleId:id,saleTs:sale0.ts,amount:sale0.total,items:sale0.items.map(i=>i.name+'×'+i.qty).join(', ')});
+    renderReports();
+    return;
+  }
   if(sale0){
     const dups=(salesCache[ym]||[]).filter(s=>{
       if(s.id===id||Math.abs(new Date(s.ts)-new Date(sale0.ts))>60000)return false;
@@ -954,7 +973,7 @@ function setRepTab(t){
 }
 function setSetTab(t){
   setTab_=t;
-  document.querySelectorAll('#set-tabs .stab').forEach((el,i)=>el.classList.toggle('on',['prods','stk','mat','ops','log'][i]===t));
+  document.querySelectorAll('#set-tabs .stab').forEach((el,i)=>el.classList.toggle('on',['prods','stk','ops','log','mat','bak'][i]===t));
   renderSettings();
 }
 
@@ -1753,6 +1772,7 @@ function renderRepToday(el){
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <div class="ct-tag ct-${ct}">${ct==='walkin'?'🏪 現場':'📱 預訂'}</div>
             ${s.operator?`<span style="background:#f0e8e0;color:var(--p);padding:1px 7px;border-radius:8px;font-size:11px;font-weight:700">👤 ${esc(s.operator)}</span>`:''}
+            ${s.restored?`<span style="background:#E0F2FE;color:#0369A1;padding:1px 7px;border-radius:8px;font-size:11px;font-weight:700">♻️ 補回</span>`:''}
           </div>
         </div>
         <div class="sli-r">
@@ -1943,6 +1963,7 @@ function renderSettings(){
   else if(setTab_==='stk')renderSetStk(el);
   else if(setTab_==='ops')renderSetOps(el);
   else if(setTab_==='log')renderSetLog(el);
+  else if(setTab_==='bak')renderSetBak(el);
   else renderSetMat(el);
 }
 function renderSetProds(el){
@@ -2117,7 +2138,10 @@ async function restoreFromLog(){
     }
   }catch(e){alert('❌ 無法讀取雲端資料，已取消。請確認網路後再試。\n'+e.message);return;}
   if(!miss){alert('✅ 雲端交易記錄已包含本機所有結帳記錄，沒有需要補回的。');return;}
-  if(!confirm('找到 '+miss+' 筆雲端缺少的交易\n期間：'+fmtDT(minTs)+' ～ '+fmtDT(maxTs)+'\n金額合計：NT$'+amt.toLocaleString()+'\n\n將補回到交易記錄。\n不會更動庫存，可重複執行不會重複補。\n\n確定補回？'))return;
+  const perDay={};
+  plan.forEach(([ym,need])=>need.forEach(l=>{const d=datStr(new Date(l.ts));const o=perDay[d]=perDay[d]||{n:0,a:0};o.n++;o.a+=Number(l.total)||0;}));
+  const dayLines=Object.keys(perDay).sort().map(d=>d.slice(5)+'　'+perDay[d].n+' 筆　NT$'+perDay[d].a.toLocaleString()).join('\n');
+  if(!confirm('找到 '+miss+' 筆雲端缺少的交易，合計 NT$'+amt.toLocaleString()+'\n\n【各日明細，請和金流日結對照】\n'+dayLines+'\n\n注意：如果某筆交易當初曾被刪除，也會一起補回，補完請在報表中刪除（會標示「補回」，刪除時不動庫存）。\n不會更動庫存，可重複執行不會重複補。\n\n確定補回？'))return;
   try{
     let added=0;
     for(const [ym,need] of plan){const r=await mergeSalesTx(ym,need.map(logToSale));added+=r.added;}
@@ -2137,6 +2161,40 @@ async function copyCoLogs(){
     if(ta){ta.style.display='block';ta.value=txt;ta.focus();ta.select();}
     alert('請在下方文字框長按 → 全選 → 拷貝');
   }
+}
+function renderSetBak(el){
+  el.innerHTML=`<div class="card"><div class="card-title">💾 匯出全部資料（備份）</div>
+  <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-bottom:10px">
+    把雲端所有資料（商品、庫存、批次、異動、各月交易、預購、夥伴、操作記錄）下載成一個 JSON 檔。<br>
+    建議：每週一次，以及每次更新程式前先按一次。檔案請存到雲端硬碟或寄給自己。
+  </div>
+  <button class="btn" id="bak-btn" onclick="exportAll(this)" style="width:100%;padding:12px;font-size:15px">⬇️ 下載備份檔</button>
+  <div id="bak-msg" style="font-size:12px;color:var(--muted);margin-top:8px"></div></div>`;
+}
+async function exportAll(btn){
+  const msg=document.getElementById('bak-msg');
+  if(!navigator.onLine){alert('目前沒有網路，無法備份');return;}
+  btn.disabled=true;const old=btn.textContent;btn.textContent='讀取中…';
+  try{
+    const snap=await withTimeout(pos.get({source:'server'}),20000,'讀取全部資料');
+    const out={_meta:{app:'半吊子廚房POS',version:'v1229-4',exportedAt:new Date().toISOString(),operator:currentOp||'',docCount:snap.size},docs:{}};
+    snap.forEach(d=>{out.docs[d.id]=d.data();});
+    const names=Object.keys(out.docs);
+    if(!out.docs.products||!names.some(n=>n.startsWith('sales_'))){
+      if(!confirm('讀到的資料看起來不完整（缺少商品或交易），仍要下載嗎？'))throw new Error('已取消');
+    }
+    const json=JSON.stringify(out);
+    const d=new Date(),pad=n=>String(n).padStart(2,'0');
+    const fn=`half-kitchen-backup-${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.json`;
+    const blob=new Blob([json],{type:'application/json'});
+    const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fn;
+    document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+    localStorage.setItem('hk_last_backup',new Date().toISOString());
+    msg.textContent=`✅ 已匯出 ${names.length} 份文件（${Math.round(json.length/1024)} KB）：${fn}`;
+  }catch(e){
+    console.error(e);msg.textContent='❌ 備份失敗：'+(e.message||e);alert('備份失敗：'+(e.message||e));
+  }finally{btn.disabled=false;btn.textContent=old;}
 }
 function renderSetLog(el){
   const logs=getCoLogs().slice().reverse(); // 最新在前
