@@ -661,7 +661,7 @@ function coLog(entry){
   try{
     const logs=JSON.parse(localStorage.getItem('hk_co_log')||'[]');
     logs.push(entry);
-    if(logs.length>200)logs.splice(0,logs.length-200);
+    if(logs.length>5000)logs.splice(0,logs.length-5000);
     localStorage.setItem('hk_co_log',JSON.stringify(logs));
   }catch(e){}
 }
@@ -1998,6 +1998,18 @@ function renderSetOps(el){
   h+=`</div>`;
   el.innerHTML=h;
 }
+async function copyCoLogs(){
+  const lines=getCoLogs().map(l=>[l.ts,l.operator||'',l.total,l.status,l.items].join(' | '));
+  const txt=lines.join('\n');
+  try{
+    await navigator.clipboard.writeText(txt);
+    alert('✅ 已複製 '+lines.length+' 筆，可直接貼上傳送');
+  }catch(e){
+    const ta=document.getElementById('co-export');
+    if(ta){ta.style.display='block';ta.value=txt;ta.focus();ta.select();}
+    alert('請在下方文字框長按 → 全選 → 拷貝');
+  }
+}
 function renderSetLog(el){
   const logs=getCoLogs().slice().reverse(); // 最新在前
   const failed=logs.filter(l=>l.status==='failed');
@@ -2005,7 +2017,9 @@ function renderSetLog(el){
   let h=`<div class="card">`;
   h+=`<div class="fb mb8"><span class="card-title">🧾 結帳記錄</span>`;
   h+=`<button class="btn btn-s btn-xs" onclick="if(confirm('確定清除所有結帳記錄？')){localStorage.removeItem('hk_co_log');renderSettings();}">清除記錄</button></div>`;
-  h+=`<div style="font-size:12px;color:var(--muted);margin-bottom:12px">儲存在本機，可用來追查失敗的結帳。共 ${logs.length} 筆。</div>`;
+  h+=`<div style="font-size:12px;color:var(--muted);margin-bottom:8px">儲存在本機，可用來追查失敗的結帳。共 ${logs.length} 筆。</div>`;
+  h+=`<button class="btn btn-p btn-sm btn-full" style="margin-bottom:12px" onclick="copyCoLogs()">📋 複製全部記錄（${logs.length} 筆）</button>`;
+  h+=`<textarea id="co-export" readonly style="display:none;width:100%;height:160px;font-size:12px;margin-bottom:12px;border:1.5px solid var(--bdr);border-radius:8px;padding:8px"></textarea>`;
   if(failed.length){
     h+=`<div style="font-size:13px;font-weight:700;color:var(--err);margin-bottom:6px">❌ 失敗（${failed.length}筆）— 這些未計入庫存和報表</div>`;
     failed.forEach(l=>{
@@ -2033,10 +2047,10 @@ function renderSetLog(el){
     h+=`<div class="txt-muted">尚無記錄（此版本更新後才開始記錄）</div>`;
   }
   // 最近20筆成功記錄
-  const ok=logs.filter(l=>l.status==='ok').slice(0,20);
+  const ok=logs.filter(l=>l.status==='ok');
   if(ok.length){
     h+=`<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--bdr)">`;
-    h+=`<div style="font-size:12px;color:var(--muted);margin-bottom:6px">最近成功記錄（最新20筆）</div>`;
+    h+=`<div style="font-size:12px;color:var(--muted);margin-bottom:6px">成功記錄（全部 ${ok.length} 筆，最新在前）</div>`;
     ok.forEach(l=>{
       h+=`<div style="font-size:12px;padding:6px 0;border-bottom:1px solid #f5f0eb;color:#666">
         ${fmtDT(l.ts)} · 👤${esc(l.operator||'-')} · ${esc(l.items)} · NT$${l.total}
