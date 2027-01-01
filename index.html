@@ -268,7 +268,7 @@ body.has-cart #main{padding-bottom:calc(var(--nav) + var(--bar-h, 140px) + env(s
   </div>
 </div>
 <div id="topbar">
-  <span class="tb-logo">🍪 半吊子廚房 POS <span style="font-size:10px;font-weight:600;opacity:.75;margin-left:4px">v1229-4</span></span>
+  <span class="tb-logo">🍪 半吊子廚房 POS <span style="font-size:10px;font-weight:600;opacity:.75;margin-left:4px">v1229-5</span></span>
   <div style="display:flex;align-items:center;gap:8px">
     <span id="op-badge" onclick="openOpSwitch()">👤 ...</span>
     <div class="tb-st" style="cursor:pointer" onclick="refreshIfStale(true)" title="點此手動同步">
@@ -752,6 +752,35 @@ function fifoDeduct(pid,qty){
   return deductions; // 回傳扣減批次紀錄
 }
 
+// ── 庫存交易：一次讀取雲端最新的 庫存/批次/異動/本月交易，在最新資料上重新計算，再一次寫回 ──
+// mutate() 必須是同步函式，直接操作全域的 stks/batches/mvs；交易衝突時會自動重跑，所以每次都從雲端最新資料開始
+async function stockTx(ym,rec,mutate){
+  const rInv=pos.doc('inventory'),rBat=pos.doc('batches'),rMov=pos.doc('movements'),rSal=pos.doc('sales_'+ym);
+  const out=await db.runTransaction(async tx=>{
+    const [si,sb,sm,ss]=await Promise.all([tx.get(rInv),tx.get(rBat),tx.get(rMov),tx.get(rSal)]);
+    if(!si.exists||!sb.exists)throw new Error('雲端庫存資料不存在，已停止寫入');
+    const fMats=si.data().mats||[];
+    const rawB=sb.data().items||{},fBat={};
+    for(const pid in rawB){const f=(rawB[pid]||[]).filter(b=>Number(b.qty)>0);if(f.length)fBat[pid]=f;}
+    // 以雲端最新資料覆蓋本機全域，再套用這次的操作
+    stks=si.data().stks||{};batches=fBat;mvs=sm.exists?(sm.data().mvs||[]).slice():[];
+    mutate();
+    const cleanB={};
+    for(const pid in batches){const f=(batches[pid]||[]).filter(b=>Number(b.qty)>0);if(f.length)cleanB[pid]=f;}
+    const outMvs=mvs.length>500?mvs.slice(-500):mvs;
+    const sales=(ss.exists?(ss.data().items||[]):[]).slice();
+    if(!sales.some(x=>x.id===rec.id))sales.push(rec);
+    sales.sort((a,b)=>String(a.ts).localeCompare(String(b.ts)));
+    tx.set(rInv,{stks,mats:fMats});
+    tx.set(rBat,{items:cleanB});
+    tx.set(rMov,{mvs:outMvs});
+    tx.set(rSal,{items:sales});
+    return{stks,mats:fMats,batches:cleanB,mvs:outMvs,sales};
+  });
+  stks=out.stks;mats=out.mats;batches=out.batches;mvs=out.mvs;
+  salesCache[ym]=out.sales;salesOK[ym]=true;
+}
+
 // ── Checkout ──
 // ── 結帳本地 Log（localStorage，不依賴 Firebase）──
 function coLog(entry){
@@ -790,19 +819,19 @@ async function checkout(){
     items:recItems.map(i=>i.name+'×'+i.qty).join(', '),status:'pending'};
   coLog(logEntry);
 
-  // FIFO 扣庫存，記錄批次來源
-  for(const c of cart){
-    const p=getProd(c.pid);if(!p)continue;
-    const deds=fifoDeduct(c.pid,c.qty);
-    const item=rec.items.find(i=>i.pid===c.pid);
-    if(item&&deds.length>0)item.batchDeductions=deds;
-    const batchInfo=deds.length>0?deds.map(d=>d.date).join(','):'未知';
-    mvs.push({id:genId(),ts:new Date().toISOString(),pid:c.pid,name:p.name,type:'out',qty:c.qty,operator:currentOp||'',
-      reason:'POS銷售['+(custType==='walkin'?'現場':'預訂')+'] 批次:'+batchInfo});
-  }
   try{
-    await addSaleTx(ym,rec); // 先寫交易（需要連線，離線會立刻失敗），成功後才寫庫存，避免庫存先被寫入卻沒有交易
-    await Promise.all([saveInv(),saveBatches(),saveMvs()]);
+    // 一次交易：讀雲端最新庫存/批次/異動/交易 → 在最新資料上 FIFO 扣庫存 → 全部一起寫回
+    await stockTx(ym,rec,()=>{
+      for(const c of cart){
+        const p=getProd(c.pid);if(!p)continue;
+        const deds=fifoDeduct(c.pid,c.qty);
+        const item=rec.items.find(i=>i.pid===c.pid);
+        if(item){if(deds.length>0)item.batchDeductions=deds;else delete item.batchDeductions;}
+        const batchInfo=deds.length>0?deds.map(d=>d.date).join(','):'未知';
+        mvs.push({id:genId(),ts:new Date().toISOString(),pid:c.pid,name:p.name,type:'out',qty:c.qty,operator:currentOp||'',
+          reason:'POS銷售['+(custType==='walkin'?'現場':'預訂')+'] 批次:'+batchInfo});
+      }
+    });
     setSyncStatus(true);
     // ✅ 儲存成功：更新本地 log 狀態
     try{
@@ -813,22 +842,39 @@ async function checkout(){
     cart=[];modMode=null;customAmt=null;
     showToast('✅ 結帳成功！','ok');
   }catch(e){
-    // ❌ 儲存失敗：更新本地 log 狀態為 failed
-    try{
-      const logs=getCoLogs();
-      const idx=logs.findIndex(l=>l.id===rec.id);
-      if(idx>=0){logs[idx].status='failed';logs[idx].err=e.message||'unknown';localStorage.setItem('hk_co_log',JSON.stringify(logs));}
-    }catch(e2){}
     console.error('Checkout save failed:',e);
-    stks=snapStks;
-    batches=snapBatches;
-    mvs=snapMvs;
-    cart=snapCart;
-    salesCache[ym]=(salesCache[ym]||[]).filter(s=>s.id!==rec.id);
-    try{await removeSalesTx(ym,s=>s.id===rec.id);}catch(e3){console.error('cleanup sale failed',e3);} // 盡力撤回已寫入雲端的交易，避免重試造成重複
-    setSyncStatus(false);
-    // ❌ 明顯警示：alert 確保店員看到
-    alert('❌ 結帳失敗！\n\n購物車已保留，請確認網路後重新結帳。\n\n（此筆已記錄在設定→結帳記錄）');
+    // 交易是「全成功或全失敗」。但若是回應途中斷線，可能其實已寫入：先向雲端確認這筆是否存在
+    let committed=false,verified=false;
+    try{
+      if(navigator.onLine){
+        const s=await withTimeout(pos.doc('sales_'+ym).get({source:'server'}),5000,'確認結帳結果');
+        verified=true;
+        committed=s.exists&&(s.data().items||[]).some(x=>x.id===rec.id);
+      }
+    }catch(e4){}
+    if(committed){
+      try{const logs=getCoLogs();const idx=logs.findIndex(l=>l.id===rec.id);if(idx>=0){logs[idx].status='ok';localStorage.setItem('hk_co_log',JSON.stringify(logs));}}catch(e5){}
+      cart=[];modMode=null;customAmt=null;
+      await loadAll(); // 重新讀取雲端，讓本機資料和雲端一致
+      showToast('✅ 結帳成功！','ok');
+    }else{
+      try{
+        const logs=getCoLogs();
+        const idx=logs.findIndex(l=>l.id===rec.id);
+        if(idx>=0){logs[idx].status='failed';logs[idx].err=(e.message||'unknown')+(verified?'':'（未能確認）');localStorage.setItem('hk_co_log',JSON.stringify(logs));}
+      }catch(e2){}
+      stks=snapStks;
+      batches=snapBatches;
+      mvs=snapMvs;
+      cart=snapCart;
+      salesCache[ym]=(salesCache[ym]||[]).filter(s=>s.id!==rec.id);
+      setSyncStatus(false);
+      if(verified){
+        alert('❌ 結帳失敗！\n\n這筆沒有寫入，庫存也沒有被扣。\n購物車已保留，請確認網路後重新結帳。\n\n（此筆已記錄在設定→結帳記錄）');
+      }else{
+        alert('⚠️ 網路不穩，無法確認這筆結帳是否成功。\n\n請先到「報表」確認有沒有這筆交易：\n・沒有 → 再重新結帳\n・有 → 不要重複結帳\n\n購物車已保留。（此筆已記錄在設定→結帳記錄）');
+      }
+    }
   }finally{
     isCheckingOut=false;
     updateAlertBanner();renderPOS();
@@ -2177,7 +2223,7 @@ async function exportAll(btn){
   btn.disabled=true;const old=btn.textContent;btn.textContent='讀取中…';
   try{
     const snap=await withTimeout(pos.get({source:'server'}),20000,'讀取全部資料');
-    const out={_meta:{app:'半吊子廚房POS',version:'v1229-4',exportedAt:new Date().toISOString(),operator:currentOp||'',docCount:snap.size},docs:{}};
+    const out={_meta:{app:'半吊子廚房POS',version:'v1229-5',exportedAt:new Date().toISOString(),operator:currentOp||'',docCount:snap.size},docs:{}};
     snap.forEach(d=>{out.docs[d.id]=d.data();});
     const names=Object.keys(out.docs);
     if(!out.docs.products||!names.some(n=>n.startsWith('sales_'))){
